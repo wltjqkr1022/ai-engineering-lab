@@ -65,6 +65,25 @@ def test_invalid_rag_options_fail_before_credentials(monkeypatch, args):
     assert exc.value.code == 2
 
 
+@pytest.mark.parametrize("save_report", [False, True])
+@pytest.mark.parametrize("question", ["Orchids \udcff", "Thyme \ud800"])
+def test_invalid_unicode_question_is_a_short_argument_error(
+    monkeypatch, tmp_path, capsys, question, save_report
+):
+    monkeypatch.setattr(cli, "getenv", lambda *args: pytest.fail("Read credentials"))
+    args = ["--llm", "--rag", question]
+    if save_report:
+        args += ["--report-dir", str(tmp_path / "reports" / "run")]
+    with pytest.raises(SystemExit) as exc:
+        cli.main(args)
+    assert exc.value.code == 2
+    out, err = capsys.readouterr()
+    assert not out
+    assert err.splitlines()[-1].endswith("error: --rag must be valid Unicode text")
+    assert "Traceback" not in err and question.split()[0] not in err
+    assert not list(tmp_path.iterdir())
+
+
 def test_missing_key_for_generation(monkeypatch, capsys):
     monkeypatch.setattr(cli, "getenv", lambda *args: "")
     with pytest.raises(SystemExit) as exc:

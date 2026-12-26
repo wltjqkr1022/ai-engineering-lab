@@ -7,7 +7,7 @@ from os import getenv
 from pathlib import Path
 from typing import Annotated, get_args
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from evaluator import (
     AssessmentError,
@@ -42,12 +42,9 @@ def _provider(parser: argparse.ArgumentParser, model: str) -> OpenAIJudge:
 
 
 def _run_rag(
-    args: argparse.Namespace, sources: Sources, parser: argparse.ArgumentParser
+    query: RagQuery, model: str, sources: Sources, parser: argparse.ArgumentParser
 ) -> tuple[dict, str | None]:
-    query = RagQuery(
-        question=args.rag, category=args.category or "garden", top_k=args.top_k or 2,
-    )
-    report, failure = run_rag(query, sources, args.model, lambda: _provider(parser, args.model))
+    report, failure = run_rag(query, sources, model, lambda: _provider(parser, model))
     if failure:
         print(f"ERROR {failure.stage} | {failure.message}", file=sys.stderr)
         return report, failure.stage
@@ -92,6 +89,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.rag is not None:
         if not args.rag.strip() or not args.llm:
             parser.error("--rag requires --llm and a nonblank question")
+        try:
+            query = RagQuery(
+                question=args.rag, category=args.category or "garden", top_k=args.top_k or 2,
+            )
+        except ValidationError:
+            # Undecodable argument bytes arrive as lone surrogates. Do not echo them.
+            parser.error("--rag must be valid Unicode text")
     elif args.report_dir is not None:
         parser.error("--report-dir requires --rag")
     elif args.top_k is not None or args.category is not None:
@@ -105,11 +109,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if cases is None:
         if args.report_dir is None:
-            report, failed_stage = _run_rag(args, sources, parser)
+            report, failed_stage = _run_rag(query, args.model, sources, parser)
         else:
             try:
                 with report_directory(args.report_dir) as staging:
-                    report, failed_stage = _run_rag(args, sources, parser)
+                    report, failed_stage = _run_rag(query, args.model, sources, parser)
                     write_reports(staging, report, failed_stage)
             except (OSError, UnicodeError) as exc:
                 print(f"ERROR report | {args.report_dir} | {exc}", file=sys.stderr)
