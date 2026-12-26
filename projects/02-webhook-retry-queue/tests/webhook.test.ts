@@ -23,6 +23,7 @@ it.each([
   ["missing pot ID", { ...reading, payload: { moisturePercent: 12 } }],
   ["string percentage", { ...reading, payload: { potId: "blue", moisturePercent: "23" } }],
   ["out of range", { ...reading, payload: { potId: "blue", moisturePercent: 101 } }],
+  ["unknown simulation", { ...reading, payload: { ...reading.payload, simulation: "typo" } }],
   ["extra property", { ...reading, debug: true }],
   ["extra payload property", { ...reading, payload: { ...reading.payload, debug: true } }],
   ["invalid JSON", '{"eventId":'],
