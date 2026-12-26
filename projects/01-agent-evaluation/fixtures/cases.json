@@ -45,7 +45,8 @@
         "quote": "The striped pot needs water on Tuesdays."
       }
     },
-    "expected": "unsupported"
+    "expected": "unsupported",
+    "expected_llm": "insufficient_evidence"
   },
   "uncited-height": {
     "candidate": {

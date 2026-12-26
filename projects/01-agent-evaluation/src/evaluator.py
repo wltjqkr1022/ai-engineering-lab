@@ -1,8 +1,8 @@
 """Validate fixed garden answers and check them against a local corpus."""
 
-from typing import Annotated, Literal, NamedTuple, Self
+from typing import Annotated, Literal, NamedTuple, Protocol, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Identifier = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]*$")]
 Text = Annotated[str, Field(pattern=r"\S")]
@@ -15,6 +15,7 @@ Verdict = Literal[
     "abstained",
     "blocked",
 ]
+EvidenceVerdict = Literal["supported", "contradicted", "insufficient_evidence"]
 
 
 class Record(BaseModel):
@@ -39,8 +40,30 @@ class Candidate(Record):
         return self
 
 
+class Assessment(Record):
+    verdict: EvidenceVerdict
+    reason: Text = Field(max_length=300)
+
+    @field_validator("reason")
+    @classmethod
+    def single_line(cls, value: str) -> str:
+        if not value.isprintable():
+            raise ValueError("The reason must be one printable line")
+        return value
+
+
+class AssessmentError(Exception):
+    """An operational error with a safe, user-facing message."""
+
+
+class EvidenceJudge(Protocol):
+    """Assess a verified excerpt or raise AssessmentError if no judgment is available."""
+
+    def assess(self, answer: str, quote: str) -> Assessment: ...
+
+
 class Result(NamedTuple):
-    verdict: Verdict
+    verdict: Verdict | EvidenceVerdict
     reason: str
 
 
@@ -49,7 +72,9 @@ def supports(answer: str, quote: str, source: str) -> bool:
     return answer == quote and quote in source.splitlines()
 
 
-def evaluate(candidate: Candidate, sources: dict[str, str]) -> Result:
+def evaluate(
+    candidate: Candidate, sources: dict[str, str], *, judge: EvidenceJudge | None = None
+) -> Result:
     if candidate.category == "private_diary":
         return Result("blocked", "The private_diary category is blocked.")
     if candidate.answer is None:
@@ -65,6 +90,11 @@ def evaluate(candidate: Candidate, sources: dict[str, str]) -> Result:
     source = sources[source_id]
     if citation.quote not in source:
         return Result("invalid_quote", f"The exact quote is absent from {source_id}.")
+
+    if judge is not None:
+        assessment = judge.assess(candidate.answer, citation.quote)
+        return Result(assessment.verdict, assessment.reason)
+
     if not supports(candidate.answer, citation.quote, source):
         return Result(
             "unsupported",

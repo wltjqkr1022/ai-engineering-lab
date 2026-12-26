@@ -1,0 +1,41 @@
+{
+  "paraphrase": {
+    "candidate": {
+      "category": "garden",
+      "question": "What grows in the striped pot?",
+      "answer": "The striped pot contains thyme.",
+      "citation": {
+        "source_id": "balcony-log",
+        "quote": "Thyme grows in the striped pot."
+      }
+    },
+    "expected": "unsupported",
+    "expected_llm": "supported"
+  },
+  "negated-claim": {
+    "candidate": {
+      "category": "garden",
+      "question": "Is thyme growing in the striped pot?",
+      "answer": "No thyme grows in the striped pot.",
+      "citation": {
+        "source_id": "balcony-log",
+        "quote": "Thyme grows in the striped pot."
+      }
+    },
+    "expected": "unsupported",
+    "expected_llm": "contradicted"
+  },
+  "planting-month": {
+    "candidate": {
+      "category": "garden",
+      "question": "When was the thyme planted?",
+      "answer": "The thyme was planted in June.",
+      "citation": {
+        "source_id": "balcony-log",
+        "quote": "Thyme grows in the striped pot."
+      }
+    },
+    "expected": "unsupported",
+    "expected_llm": "insufficient_evidence"
+  }
+}
