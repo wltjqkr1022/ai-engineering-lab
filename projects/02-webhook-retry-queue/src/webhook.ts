@@ -6,6 +6,7 @@ export interface Webhook {
   payload: {
     potId: string;
     moisturePercent: number;
+    simulation?: "busy_once" | "busy_always";
   };
 }
 
@@ -29,6 +30,7 @@ const body = {
       properties: {
         potId: identifier,
         moisturePercent: { type: "integer", minimum: 0, maximum: 100 },
+        simulation: { enum: ["busy_once", "busy_always"] },
       },
     },
   },

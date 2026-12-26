@@ -11,6 +11,7 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
   const schema = "queue_test_" + randomUUID().replaceAll("-", "");
   const admin = new Pool({ connectionString: testUrl });
   let schemaCreated = false;
+  let schemaSql: string;
   let first: Pool;
   let second: Pool;
   const app = buildApp((event) => enqueue(first, event));
@@ -20,6 +21,32 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
     payload: { potId: "blue", moisturePercent: 23 },
   };
   const post = (payload: object) => app.inject({ method: "POST", url: "/webhooks", payload });
+  const busyOnce: Webhook = {
+    ...reading,
+    payload: { ...reading.payload, simulation: "busy_once" },
+  };
+
+  async function persistedJob() {
+    const { rows } = await second.query(
+      `SELECT *, extract(epoch FROM next_attempt_at - last_attempt_at)::float8 AS delay
+       FROM webhook_jobs WHERE event_id = $1`,
+      [reading.eventId],
+    );
+    return rows[0];
+  }
+
+  // Move both timestamps into the past without changing their interval.
+  async function makeRetryDue() {
+    const { rowCount } = await second.query(
+      `UPDATE webhook_jobs
+       SET last_attempt_at = last_attempt_at - interval '1 hour',
+           next_attempt_at = next_attempt_at - interval '1 hour'
+       WHERE event_id = $1 AND state = 'retry_wait'`,
+      [reading.eventId],
+    );
+    expect(rowCount).toBe(1);
+  }
+
   async function jobs() {
     const { rows } = await second.query(
       "SELECT event_id, payload, state, outcome FROM webhook_jobs ORDER BY event_id",
@@ -35,8 +62,8 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
     second = new Pool({ connectionString: url.href });
     await admin.query(`CREATE SCHEMA ${schema}`);
     schemaCreated = true;
-    const sql = await readFile(new URL("../schema.sql", import.meta.url), "utf8");
-    await first.query(sql);
+    schemaSql = await readFile(new URL("../schema.sql", import.meta.url), "utf8");
+    await first.query(schemaSql);
   });
 
   beforeEach(async () => {
@@ -66,6 +93,8 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
       eventId: reading.eventId,
       state: "completed",
       outcome: "water",
+      attemptCount: 1,
+      nextAttemptAt: null,
     });
     expect((await post(reading)).statusCode).toBe(200);
     expect(await processNext(first)).toBeNull();
@@ -94,6 +123,8 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
         eventId: "reading-2",
         state: "completed",
         outcome: "hold",
+        attemptCount: 1,
+        nextAttemptAt: null,
       });
       expect(await processNext(second)).toBeNull();
       return { state: "completed", outcome: "water" };
@@ -102,17 +133,28 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
     expect((await jobs()).map((job) => job.outcome)).toEqual(["water", "hold"]);
   });
 
-  it("records a terminal business failure without requeueing a duplicate", async () => {
-    const unknown = { ...reading, payload: { ...reading.payload, potId: "silver" } };
+  it.each([
+    ["without a simulation", reading],
+    ["even when the sensor is busy", busyOnce],
+  ] as const)("keeps unknown pots terminal %s", async (_, event) => {
+    const unknown = { ...event, payload: { ...event.payload, potId: "silver" } };
     expect((await post(unknown)).statusCode).toBe(202);
     expect(await processNext(second)).toEqual({
       eventId: reading.eventId,
       state: "failed",
       outcome: "unknown_pot",
+      attemptCount: 1,
+      nextAttemptAt: null,
     });
     expect((await post(unknown)).statusCode).toBe(200);
     expect(await processNext(first)).toBeNull();
-    expect(await jobs()).toMatchObject([{ state: "failed", outcome: "unknown_pot" }]);
+    expect(await persistedJob()).toMatchObject({
+      state: "failed",
+      outcome: "unknown_pot",
+      attempt_count: 1,
+      next_attempt_at: null,
+      finished_at: expect.any(Date),
+    });
   });
 
   it("rolls back an interrupted handler so another worker can claim the same job", async () => {
@@ -122,11 +164,155 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
         throw new Error("interrupted");
       }),
     ).rejects.toThrow("interrupted");
-    expect(await jobs()).toMatchObject([{ state: "queued", outcome: null }]);
+    expect(await persistedJob()).toMatchObject({
+      state: "queued",
+      outcome: null,
+      attempt_count: 0,
+      last_attempt_at: null,
+    });
     expect(await processNext(second)).toEqual({
       eventId: reading.eventId,
       state: "completed",
       outcome: "water",
+      attemptCount: 1,
+      nextAttemptAt: null,
+    });
+    expect(await processNext(first)).toBeNull();
+  });
+
+  it("skips a future retry without blocking other due jobs", async () => {
+    await enqueue(first, busyOnce);
+    await processNext(first);
+    await first.query(
+      `UPDATE webhook_jobs SET next_attempt_at = statement_timestamp() + interval '1 hour'
+       WHERE event_id = $1`,
+      [reading.eventId],
+    );
+    const future = await persistedJob();
+    expect(await processNext(second)).toBeNull();
+    await enqueue(first, { ...reading, eventId: "ready" });
+    expect((await processNext(second))?.eventId).toBe("ready");
+    expect(await persistedJob()).toEqual(future);
+  });
+
+  it("preserves a retry across schema reapplication and duplicates, then succeeds", async () => {
+    expect((await post(busyOnce)).statusCode).toBe(202);
+    const result = await processNext(first);
+    const scheduled = await persistedJob();
+    expect(result).toEqual({
+      eventId: reading.eventId,
+      state: "retry_wait",
+      outcome: "sensor_busy",
+      attemptCount: 1,
+      nextAttemptAt: scheduled.next_attempt_at,
+    });
+    expect(scheduled).toMatchObject({
+      state: "retry_wait",
+      outcome: "sensor_busy",
+      attempt_count: 1,
+      delay: 5,
+      finished_at: null,
+    });
+    await second.query(schemaSql);
+    expect((await post(reading)).statusCode).toBe(200);
+    expect(await persistedJob()).toEqual(scheduled);
+
+    await makeRetryDue();
+    expect(await processNext(first)).toEqual({
+      eventId: reading.eventId,
+      state: "completed",
+      outcome: "water",
+      attemptCount: 2,
+      nextAttemptAt: null,
+    });
+    expect(await persistedJob()).toMatchObject({
+      state: "completed",
+      outcome: "water",
+      attempt_count: 2,
+      next_attempt_at: null,
+      finished_at: expect.any(Date),
+    });
+  });
+
+  it("caps the delay and exhausts after five attempts including the original", async () => {
+    const busy = { ...reading, payload: { ...reading.payload, simulation: "busy_always" } };
+    expect((await post(busy)).statusCode).toBe(202);
+    for (const [index, delay] of [5, 10, 20, 20].entries()) {
+      await processNext(first);
+      expect(await persistedJob()).toMatchObject({
+        state: "retry_wait",
+        outcome: "sensor_busy",
+        attempt_count: index + 1,
+        delay,
+        finished_at: null,
+      });
+      await makeRetryDue();
+    }
+
+    expect(await processNext(second)).toEqual({
+      eventId: reading.eventId,
+      state: "exhausted",
+      outcome: "sensor_busy",
+      attemptCount: 5,
+      nextAttemptAt: null,
+    });
+    const exhausted = await persistedJob();
+    expect(exhausted).toMatchObject({
+      state: "exhausted",
+      outcome: "sensor_busy",
+      attempt_count: 5,
+      next_attempt_at: null,
+      finished_at: expect.any(Date),
+    });
+    await first.query(schemaSql);
+    expect((await post(reading)).statusCode).toBe(200);
+    expect(await processNext(first)).toBeNull();
+    expect(await persistedJob()).toEqual(exhausted);
+  });
+
+  it("locks a due retry and preserves the exact schedule and count on rollback", async () => {
+    await enqueue(first, busyOnce);
+    await processNext(first);
+    await makeRetryDue();
+    const due = await persistedJob();
+    await expect(
+      processNext(first, async (_, attempt) => {
+        expect(attempt).toBe(2);
+        expect(await processNext(second)).toBeNull();
+        throw new Error("interrupted retry");
+      }),
+    ).rejects.toThrow("interrupted retry");
+    expect(await persistedJob()).toEqual(due);
+    expect(await processNext(second)).toMatchObject({ state: "completed", attemptCount: 2 });
+  });
+
+  it("upgrades the PR #8 schema twice without reviving terminal jobs", async () => {
+    const original = await readFile(new URL("./fixtures/pr8-schema.sql", import.meta.url), "utf8");
+    await admin.query(`DROP TABLE ${schema}.webhook_jobs`);
+    await first.query(original);
+    await first.query(
+      `INSERT INTO webhook_jobs (event_id, event_type, payload, state, outcome, finished_at)
+       VALUES ('done', 'garden.reading', $1, 'completed', 'water', now()),
+              ('failed', 'garden.reading', $2, 'failed', 'unknown_pot', now()),
+              ('pending', 'garden.reading', $1, 'queued', NULL, NULL)`,
+      [reading.payload, { ...reading.payload, potId: "silver" }],
+    );
+    const before = (await first.query("SELECT * FROM webhook_jobs ORDER BY event_id")).rows;
+    await first.query(schemaSql);
+    await first.query(schemaSql);
+    const after = (await second.query("SELECT * FROM webhook_jobs ORDER BY event_id")).rows;
+    expect(after).toEqual(
+      before.map((job) => ({
+        ...job,
+        attempt_count: job.state === "queued" ? 0 : 1,
+        last_attempt_at: job.finished_at,
+        next_attempt_at: job.state === "queued" ? job.created_at : null,
+      })),
+    );
+    expect(await processNext(second)).toMatchObject({
+      eventId: "pending",
+      state: "completed",
+      attemptCount: 1,
     });
     expect(await processNext(first)).toBeNull();
   });

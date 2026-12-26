@@ -1,12 +1,12 @@
 # Webhook Workflow & Safe Retry Queue
 
-A local Fastify server accepts synthetic garden readings. Each accepted event becomes one PostgreSQL job. A separate TypeScript worker processes at most one job per run and records a watering recommendation in the same row. It never contacts a device or an external service.
+A local Fastify server accepts synthetic garden readings. Each accepted event becomes one PostgreSQL job. A separate TypeScript worker makes at most one attempt per run. It records a watering recommendation or a failure in that row and schedules a bounded retry when a sensor is busy. It never contacts a device or an external service.
 
-## Run locally
+## Set up or upgrade
 
 Use Node.js 24, npm and a running PostgreSQL instance with `createdb` and `psql` available. The examples assume your local role can create databases and connect on port 5432. Adjust the connection URLs for your local setup. Keep credentials out of the repository.
 
-From the repository root, install dependencies and create a dedicated database once.
+Start from the repository root. For a fresh installation, create the database once. If you already have the queue from PR #8, stop the old server and workers, skip `createdb` and use your existing database URL.
 
 ```sh
 cd projects/02-webhook-retry-queue
@@ -19,7 +19,7 @@ psql -X "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f schema.sql
 npm start
 ```
 
-`schema.sql` creates the jobs table and a partial index for queued jobs. Reapplying it leaves existing rows intact. It does not upgrade an older table definition. Run `npm run build` again after editing the TypeScript source.
+The same `schema.sql` initializes a fresh table or upgrades the PR #8 table in place. Run it in a single transaction as shown. It replaces the state checks and the pending index, which requires a table lock. Old queued rows start at zero attempts and are eligible from their creation time. Completed and failed rows keep their outcome and finish time and count as one attempt. Reapplying the script preserves existing counts and schedules.
 
 The server listens on `127.0.0.1` at port 3000 by default. Set `PORT` to change it. This synthetic endpoint has no signature verification. Keep it local.
 
@@ -34,7 +34,7 @@ curl -i http://127.0.0.1:3000/webhooks \
   --data '{"eventId":"reading-1","type":"garden.reading","payload":{"potId":"blue","moisturePercent":23}}'
 ```
 
-The envelope requires exactly these fields. Both IDs must be 1–64 ASCII letters, digits, underscores or hyphens, starting with a letter or digit. The only event type is `garden.reading`. The moisture percentage must be an integer from 0 to 100. Fastify [validates the JSON](https://fastify.dev/docs/latest/Reference/Validation-and-Serialization/) with coercion and automatic property removal disabled.
+The fields shown above are required. Both IDs must be 1–64 ASCII letters, digits, underscores or hyphens, starting with a letter or digit. The only event type is `garden.reading`. The moisture percentage must be an integer from 0 to 100. The only optional field is `payload.simulation`, which accepts `busy_once` or `busy_always`. Fastify [validates the JSON](https://fastify.dev/docs/latest/Reference/Validation-and-Serialization/) with coercion and automatic property removal disabled.
 
 | HTTP response | Meaning |
 | --- | --- |
@@ -51,22 +51,45 @@ npm run worker
 psql -X "$DATABASE_URL" -c 'SELECT event_id, state, outcome, finished_at FROM webhook_jobs ORDER BY created_at, event_id'
 ```
 
-The first run prints `{"eventId":"reading-1","state":"completed","outcome":"water"}`. The second prints `{"state":"idle"}` because there is no unlocked queued job. The query shows one completed row. To try a failure, send a fresh event ID with `potId` set to `silver` and run the worker again.
+The first run prints `{"eventId":"reading-1","state":"completed","outcome":"water","attemptCount":1,"nextAttemptAt":null}`. The second prints `{"state":"idle"}` because there is no unlocked job due now. The query shows one completed row.
+
+## Observe a retry
+
+Send a new reading that simulates a busy sensor on its first attempt.
+
+```sh
+curl -i http://127.0.0.1:3000/webhooks \
+  -H 'Content-Type: application/json' \
+  --data '{"eventId":"retry-demo","type":"garden.reading","payload":{"potId":"blue","moisturePercent":23,"simulation":"busy_once"}}'
+npm run worker
+psql -X "$DATABASE_URL" -c 'SELECT event_id, state, outcome, attempt_count, last_attempt_at, next_attempt_at, finished_at FROM webhook_jobs ORDER BY created_at, event_id'
+```
+
+The first attempt records `retry_wait` and `sensor_busy`. The worker prints `nextAttemptAt` in UTC and exits. Run `npm run worker` again at or after that time. An early run can process another due job or return `idle`. The second attempt completes with `water`. The row now shows two attempts, a finish time and no next attempt.
+
+To see exhaustion, use a fresh event ID with `busy_always` and invoke the worker at each due time. There is no background scheduler. A job stays eligible until a worker picks it up.
+
+### Timing and outcomes
+
+The limit is **five committed attempts including the first**. After retryable failure number `n`, the delay is `min(5 × 2^(n − 1), 20)` seconds. The four delays are **5, 10, 20 and 20 seconds**. The fifth retryable failure ends processing. PostgreSQL uses [statement_timestamp()](https://www.postgresql.org/docs/17/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT) to check eligibility and to measure the delay from the update that records each failure.
+
+| State | Meaning | Next attempt |
+| --- | --- | --- |
+| `queued` | New reading with zero attempts | Immediately eligible |
+| `retry_wait` | The latest attempt returned `sensor_busy` | Eligible when `next_attempt_at` is reached |
+| `completed` | For `blue` and `gold`, record `water` below 30 percent or `hold` otherwise | None |
+| `failed` | Any other pot, such as `silver`, returns `unknown_pot` even with a simulation | None |
+| `exhausted` | The fifth attempt returned `sensor_busy` | None |
+
+`outcome` holds the most recent result. A successful retry replaces the prior error. Only terminal jobs have a `finished_at` timestamp.
 
 ## Duplicate delivery and interruption
 
 The case-sensitive `event_id` primary key is the identity for this single synthetic source. The server awaits one autocommitted [INSERT with ON CONFLICT DO NOTHING](https://www.postgresql.org/docs/17/sql-insert.html). Concurrent deliveries compete for the same key. Even a valid redelivery with different data cannot replace the winner or restart a finished job. Keep the row to preserve that protection.
 
-The worker uses [one PostgreSQL connection per transaction](https://node-postgres.com/features/transactions). It locks the oldest available queued row with [FOR UPDATE SKIP LOCKED](https://www.postgresql.org/docs/17/sql-select.html). Another worker may finish a later job first. The lock represents work in progress, so there is no separate processing state that can get stuck after a disconnect.
+The worker uses [one PostgreSQL connection per transaction](https://node-postgres.com/features/transactions). It claims the earliest due `queued` or `retry_wait` row with [FOR UPDATE SKIP LOCKED](https://www.postgresql.org/docs/17/sql-select.html), breaking ties by event ID. A second worker can skip that row and finish another job first.
 
-| Transition | Cause and stored result |
-| --- | --- |
-| New → `queued` | Accepted reading with no outcome yet. |
-| `queued` → `completed` | For `blue` and `gold`, record `water` below 30 percent or `hold` otherwise. |
-| `queued` → `failed` | Any other pot records `unknown_pot`. This domain failure is terminal. |
-| `queued` → `queued` | An unexpected exception rolls back the transaction. If the process exits before commit, PostgreSQL releases the claim when the connection closes. Run the worker again. |
-
-The outcome, final state and finish time commit together. A crash after commit leaves the final row intact, even if the worker printed nothing. A calculation may run again after rollback. This design relies on short, database-only work. It cannot undo an external effect. There is no polling loop, retry schedule or dead-letter handling in this milestone.
+The attempt count, outcome, state and timestamps commit together. An unexpected exception rolls back the attempt. If the process dies before commit, PostgreSQL releases its lock when the connection closes and the previous count and schedule remain intact. A committed retry survives restarts. Unexpected exceptions can recur without consuming the retry budget, which applies only to explicit processing results. This design relies on short, database-only work. It cannot undo an external effect and has no dead-letter workflow.
 
 ## Verify
 
@@ -81,6 +104,6 @@ npm run test:integration
 
 `npm test` runs both suites. `npm run test:integration` selects just the PostgreSQL suite. Without `TEST_DATABASE_URL`, Vitest reports the database tests as skipped. Tests never fall back to `DATABASE_URL`. Each integration suite creates and drops its own randomly named schema.
 
-The request tests check malformed input, strict types, duplicate responses and write failures. The database tests check visibility from a second connection, repeated delivery, twelve simultaneous submissions, workers competing for locked rows, both terminal states and recovery after an exception.
+The request tests cover validation, duplicates and write failures. The database tests upgrade a copy of the PR #8 schema, reapply the migration, check twelve simultaneous deliveries and exercise independent workers. They verify the scheduled intervals before moving timestamps in the test schema to exercise early claims, successful retries, exhaustion and rollback without sleeping.
 
-Local verification used Node.js 24.18.1 and PostgreSQL 17.11. All 12 request tests and 5 database tests passed. A separate live HTTP run also checked that a worker exiting after the claim left the job available, that a queued job survived a PostgreSQL restart and that a database outage returned `503`.
+Local verification used Node.js 24.18.1 and PostgreSQL 17.11. All 13 request tests and 11 database tests passed. In a separate HTTP run, the retry timestamp survived a PostgreSQL restart and a duplicate delivery. Exiting a test worker after its update but before commit left the previous schedule in place. The next worker completed attempt two.
