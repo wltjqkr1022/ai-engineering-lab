@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 import cli
+import rag
 from evaluator import Assessment, AssessmentError
 from rag import GeneratedAnswer
 
@@ -32,8 +33,8 @@ def read_pair(directory):
 
 def test_report_pair_uses_one_rag_run(tmp_path, provider, capsys, monkeypatch):
     destination = tmp_path / "reports" / "garden"
-    retrieve = Mock(wraps=cli.retrieve)
-    monkeypatch.setattr(cli, "retrieve", retrieve)
+    retrieve = Mock(wraps=rag.retrieve)
+    monkeypatch.setattr(rag, "retrieve", retrieve)
     assert cli.main([*ARGS, "--report-dir", str(destination)]) == 0
     out, err = capsys.readouterr()
     assert not err

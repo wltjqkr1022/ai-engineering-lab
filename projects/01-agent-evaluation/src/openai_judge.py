@@ -9,6 +9,7 @@ from evaluator import Assessment, AssessmentError, Record
 from json_utils import parse_json
 from rag import GeneratedAnswer, Passage
 
+DEFAULT_MODEL = "gpt-5.4-mini"
 Output = TypeVar("Output", bound=Record)
 
 GENERATION = """Answer the question using only the supplied passages.
