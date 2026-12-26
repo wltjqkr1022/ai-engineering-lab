@@ -1,25 +1,30 @@
-"""Evaluate fixed answers in local JSON files."""
+"""Evaluate fixed answers or retrieve, generate and assess an answer to one question."""
 
 import argparse
+import json
 import sys
 from os import getenv
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, get_args
 
 from pydantic import Field, TypeAdapter, ValidationError
 
 from evaluator import (
+    BLOCKED,
     AssessmentError,
     Candidate,
+    Category,
     EvidenceVerdict,
     Identifier,
     Record,
+    Result,
     Text,
     Verdict,
     evaluate,
 )
 from json_utils import parse_json
 from openai_judge import OpenAIJudge
+from rag import MAX_PASSAGES, GeneratedAnswer, evaluate_generated, retrieve
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 DEFAULT_MODEL = "gpt-5.4-mini"
@@ -47,15 +52,69 @@ def load(path: Path, schema):
         raise ValueError(f"{path}: {exc}") from exc
 
 
+def _provider(parser: argparse.ArgumentParser, model: str) -> OpenAIJudge:
+    api_key = getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        parser.error("--llm requires OPENAI_API_KEY")
+    return OpenAIJudge(model, api_key)
+
+
+def _run_rag(args: argparse.Namespace, sources: Sources, parser: argparse.ArgumentParser) -> int:
+    category = args.category or "garden"
+    top_k = args.top_k or 2
+    blocked = category == "private_diary"
+    passages = [] if blocked else retrieve(args.rag, sources, top_k)
+    generated = GeneratedAnswer(answer=None, citations=[])
+    if blocked:
+        result = BLOCKED
+    elif not passages:
+        result = Result("no_evidence", "No passage shares a search term with the question.")
+    else:
+        provider = _provider(parser, args.model)
+        stage = "generation"
+        try:
+            generated = provider.generate(args.rag, passages)
+            stage = "assessment"
+            result = evaluate_generated(generated, passages, provider)
+        except AssessmentError as exc:
+            print(f"ERROR {stage} | {exc}", file=sys.stderr)
+            return 3
+
+    report = {
+        "question": args.rag,
+        "category": category,
+        "model": args.model,
+        "top_k": top_k,
+        "retrieved": [p.model_dump() for p in passages],
+        **generated.model_dump(),
+        "verdict": result.verdict,
+        "reason": result.reason,
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if result.verdict == "supported" else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--sources", type=Path, default=FIXTURES / "sources.json",
         help="JSON source map (defaults to fixtures/sources.json)",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--cases", type=Path, default=FIXTURES / "cases.json",
         help="JSON evaluation cases (defaults to fixtures/cases.json)",
+    )
+    mode.add_argument(
+        "--rag", metavar="QUESTION",
+        help="With --llm, send a question and retrieved passages to OpenAI, then judge the answer",
+    )
+    parser.add_argument(
+        "--top-k", type=int, choices=range(1, MAX_PASSAGES + 1),
+        help="Maximum passages to retrieve for --rag (default 2)",
+    )
+    parser.add_argument(
+        "--category", choices=get_args(Category), help="Request category for --rag (default garden)",
     )
     parser.add_argument(
         "--llm", action="store_true",
@@ -65,20 +124,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.model is not None and (not args.llm or not args.model.strip()):
         parser.error("--model requires --llm and a nonblank model name")
+    args.model = (args.model or DEFAULT_MODEL).strip()
+    if args.rag is not None:
+        if not args.rag.strip() or not args.llm:
+            parser.error("--rag requires --llm and a nonblank question")
+    elif args.top_k is not None or args.category is not None:
+        parser.error("--top-k and --category require --rag")
 
     try:
         sources = load(args.sources, Sources)
-        cases = load(args.cases, Cases)
+        cases = load(args.cases, Cases) if args.rag is None else None
     except ValueError as exc:
         parser.error(str(exc))
 
-    judge = None
-    if args.llm:
-        api_key = getenv("OPENAI_API_KEY", "").strip()
-        if not api_key:
-            parser.error("--llm requires OPENAI_API_KEY")
-        judge = OpenAIJudge((args.model or DEFAULT_MODEL).strip(), api_key)
+    if cases is None:
+        return _run_rag(args, sources, parser)
 
+    judge = _provider(parser, args.model) if args.llm else None
     matched = 0
     for case_id, case in cases.items():
         try:

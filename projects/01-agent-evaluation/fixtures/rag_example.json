@@ -1,0 +1,14 @@
+{
+  "question": "What grows in the striped pot and when does it need water?",
+  "generation": {
+    "answer": "The striped pot contains thyme and needs water on Tuesdays.",
+    "citations": [
+      {"source_id": "balcony-log", "line": 1, "quote": "Thyme grows in the striped pot."},
+      {"source_id": "watering-card", "line": 1, "quote": "The striped pot needs water on Tuesdays."}
+    ]
+  },
+  "assessment": {
+    "verdict": "supported",
+    "reason": "The two excerpts identify the herb and its watering day."
+  }
+}
