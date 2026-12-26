@@ -1,6 +1,6 @@
 # AI Agent Evaluation & Guardrails
 
-This Python CLI checks answers against two synthetic balcony garden notes. By default it evaluates fixed cases against hand-written expectations. A `PASS` means the verdict matched its label. Even a fabricated quotation should pass its test when the evaluator catches it. With [retrieval-augmented generation (RAG)](#ask-one-question-with-retrieval), the CLI can also retrieve evidence, generate a cited answer and evaluate it.
+This Python CLI checks answers against two synthetic balcony garden notes. By default it evaluates fixed cases against hand-written expectations. A `PASS` means the verdict matched its label. Even a fabricated quotation should pass its test when the evaluator catches it. With [retrieval-augmented generation (RAG)](#ask-one-question-with-retrieval), the CLI can also retrieve evidence, generate a cited answer and evaluate it. A [local FastAPI endpoint](#evaluate-one-question-over-http) runs the same pipeline over HTTP.
 
 ## Run locally
 
@@ -52,7 +52,7 @@ These are hand-written labels. The tests simulate provider responses and do not 
 
 ### Run with a live model
 
-Only `--llm` enables external requests, which may incur API charges. The [adapter](src/openai_judge.py) uses Python's standard HTTPS client and the existing Pydantic dependency. No SDK installation is needed. Export [`OPENAI_API_KEY`](https://developers.openai.com/api/docs/quickstart) in the process environment. The CLI reads no other credentials and does not load `.env` files.
+In the CLI, only `--llm` enables external requests, which may incur API charges. The [adapter](src/openai_judge.py) uses Python's standard HTTPS client and the existing Pydantic dependency. No SDK installation is needed. Export [`OPENAI_API_KEY`](https://developers.openai.com/api/docs/quickstart) in the process environment. The CLI reads no other credentials and does not load `.env` files.
 
 ```sh
 .venv/bin/python src/cli.py --llm --cases fixtures/llm_cases.json
@@ -124,9 +124,71 @@ env -i .venv/bin/python src/cli.py --llm --rag "Where are the orchids?" --report
 env -i .venv/bin/python -m pytest -q tests/test_reports.py::test_report_pair_uses_one_rag_run
 ```
 
+## Evaluate one question over HTTP
+
+Follow [Run locally](#run-locally) to install the dependencies. From `projects/01-agent-evaluation`, start the [app factory](src/api.py) with [Uvicorn](https://uvicorn.dev/settings/). Keep it on loopback. This lab has no authentication or rate limits.
+
+```sh
+.venv/bin/python -m uvicorn api:create_app --factory --app-dir src --host 127.0.0.1 --port 8000
+```
+
+Startup validates the bundled [garden notes](fixtures/sources.json) once. The app makes no provider calls at startup. From a second terminal, try this local decision without an API key.
+
+```sh
+curl -sS http://127.0.0.1:8000/rag/evaluate \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"Where are the orchids?"}'
+```
+
+```json
+{
+  "question": "Where are the orchids?",
+  "category": "garden",
+  "top_k": 2,
+  "model": "gpt-5.4-mini",
+  "retrieved": [],
+  "answer": null,
+  "citations": [],
+  "verdict": "no_evidence",
+  "reason": "No passage shares a search term with the question."
+}
+```
+
+For generation, set `OPENAI_API_KEY` in the server environment before starting Uvicorn. Posting an eligible question opts into up to two billable OpenAI requests using `gpt-5.4-mini` with `store` set to `false`. Use synthetic questions only. Generation sends the question and retrieved source IDs, line numbers and text. Assessment sends only the answer and verified quotes. The [CLI citation checks](#generate-and-assess-with-openai) run between these steps.
+
+```sh
+curl -sS http://127.0.0.1:8000/rag/evaluate \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"What grows in the striped pot and when does it need water?","category":"garden","top_k":2}'
+```
+
+`POST /rag/evaluate` accepts a JSON object with a nonblank `question` of at most 2,000 characters. Optional fields are `category` (`garden` by default or `private_diary`) and integer `top_k` (1–5, default 2). Extra fields and query parameters are rejected. Clients cannot select files, credentials, provider URLs or models. The endpoint writes no reports.
+
+A **200** response includes the question, category, retrieval limit, configured model and a decision with `verdict` and `reason`. Each ranked entry in `retrieved` has `source_id`, `line`, `text` and `score`. Each generated citation in `citations` has `source_id`, `line` and `quote`. Check the verdict before using `answer`.
+
+- `blocked` and `no_evidence` return empty lists and a null answer before key lookup. An `abstained` result retains the retrieved passages and has a null answer and no citations.
+- `missing_evidence`, `not_retrieved` and `invalid_quote` retain the generated output for diagnosis. These and abstentions skip assessment.
+- `supported`, `contradicted` and `insufficient_evidence` are completed model judgments.
+
+[Errors](https://fastapi.tiangolo.com/tutorial/handling-errors/) use a JSON `detail` string without a verdict.
+
+| Status | Meaning |
+| --- | --- |
+| 400 | The server could not read the body, for example due to invalid UTF-8. |
+| 422 | Malformed JSON, invalid fields, out-of-range values or query parameters. |
+| 503 | Generation needs the server's API key and it is missing or blank. |
+| 502 | The provider failed, timed out or returned invalid output. The message names the generation or assessment stage. |
+| 500 | Unexpected internal error. |
+
+Run the [FastAPI TestClient](https://fastapi.tiangolo.com/tutorial/testing/) tests with the [Starlette test backend](https://starlette.dev/testclient/) installed by `requirements.txt`. They exercise real retrieval and simulated generation, assessment and failures. They do not verify live API access or model quality.
+
+```sh
+env -i .venv/bin/python -m pytest -q tests/test_api.py
+```
+
 ## Input files
 
-Both flows default to the bundled [sources](fixtures/sources.json). Fixed evaluation also loads [cases](fixtures/cases.json). To try your own synthetic data, substitute local paths in this command.
+Both CLI flows default to the bundled [sources](fixtures/sources.json). Fixed evaluation also loads [cases](fixtures/cases.json). To try your own synthetic data, substitute local paths in this command.
 
 ```sh
 .venv/bin/python src/cli.py --sources fixtures/sources.json --cases fixtures/cases.json

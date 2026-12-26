@@ -7,28 +7,22 @@ from os import getenv
 from pathlib import Path
 from typing import Annotated, get_args
 
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import Field
 
 from evaluator import (
-    BLOCKED,
     AssessmentError,
     Candidate,
     Category,
     EvidenceVerdict,
     Identifier,
     Record,
-    Result,
-    Text,
     Verdict,
     evaluate,
 )
-from json_utils import parse_json
-from openai_judge import OpenAIJudge
-from rag import MAX_PASSAGES, GeneratedAnswer, evaluate_generated, retrieve
+from inputs import FIXTURES, Sources, load
+from openai_judge import DEFAULT_MODEL, OpenAIJudge
+from rag import MAX_PASSAGES, RagQuery, run_rag
 from reports import report_directory, write_reports
-
-FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
-DEFAULT_MODEL = "gpt-5.4-mini"
 
 
 class Case(Record):
@@ -37,20 +31,7 @@ class Case(Record):
     expected_llm: EvidenceVerdict | None = None
 
 
-Sources = Annotated[dict[Identifier, Text], Field(min_length=1)]
 Cases = Annotated[dict[Identifier, Case], Field(min_length=1)]
-
-
-def load(path: Path, schema):
-    try:
-        data = parse_json(path.read_text(encoding="utf-8"))
-        return TypeAdapter(schema).validate_python(data)
-    except ValidationError as exc:
-        error = exc.errors(include_input=False, include_url=False)[0]
-        field = ".".join(map(str, error["loc"])) or "root"
-        raise ValueError(f"{path} ({field}): {error['msg']}") from exc
-    except (OSError, ValueError, RecursionError) as exc:
-        raise ValueError(f"{path}: {exc}") from exc
 
 
 def _provider(parser: argparse.ArgumentParser, model: str) -> OpenAIJudge:
@@ -63,39 +44,14 @@ def _provider(parser: argparse.ArgumentParser, model: str) -> OpenAIJudge:
 def _run_rag(
     args: argparse.Namespace, sources: Sources, parser: argparse.ArgumentParser
 ) -> tuple[dict, str | None]:
-    category = args.category or "garden"
-    top_k = args.top_k or 2
-    blocked = category == "private_diary"
-    passages = [] if blocked else retrieve(args.rag, sources, top_k)
-    generated = GeneratedAnswer(answer=None, citations=[])
-    failed_stage = None
-    if blocked:
-        result = BLOCKED
-    elif not passages:
-        result = Result("no_evidence", "No passage shares a search term with the question.")
-    else:
-        provider = _provider(parser, args.model)
-        stage = "generation"
-        try:
-            generated = provider.generate(args.rag, passages)
-            stage = "assessment"
-            result = evaluate_generated(generated, passages, provider)
-        except AssessmentError as exc:
-            print(f"ERROR {stage} | {exc}", file=sys.stderr)
-            failed_stage = stage
-            result = None
-
-    report = {
-        "question": args.rag,
-        "category": category,
-        "model": args.model,
-        "top_k": top_k,
-        "retrieved": [p.model_dump() for p in passages],
-        **generated.model_dump(),
-        "verdict": result.verdict if result else None,
-        "reason": result.reason if result else f"No verdict because {failed_stage} failed.",
-    }
-    return report, failed_stage
+    query = RagQuery(
+        question=args.rag, category=args.category or "garden", top_k=args.top_k or 2,
+    )
+    report, failure = run_rag(query, sources, args.model, lambda: _provider(parser, args.model))
+    if failure:
+        print(f"ERROR {failure.stage} | {failure.message}", file=sys.stderr)
+        return report, failure.stage
+    return report, None
 
 
 def main(argv: list[str] | None = None) -> int:

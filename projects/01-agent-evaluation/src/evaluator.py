@@ -68,8 +68,11 @@ class EvidenceJudge(Protocol):
     def assess(self, answer: str, quote: str | list[str]) -> Assessment: ...
 
 
+ResultVerdict = Verdict | EvidenceVerdict | Literal["no_evidence", "not_retrieved"]
+
+
 class Result(NamedTuple):
-    verdict: Verdict | EvidenceVerdict | Literal["no_evidence", "not_retrieved"]
+    verdict: ResultVerdict
     reason: str
 
 
