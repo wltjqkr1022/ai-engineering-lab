@@ -99,6 +99,31 @@ Use the [live model setup](#run-with-a-live-model) above. The following command 
 4. **Check every citation locally.** An answer without citations yields `missing_evidence`. A source and line pair outside the retrieved set yields `not_retrieved`, even if the text exists elsewhere in the corpus. Each quote must be an exact substring of its own retrieved line or the verdict is `invalid_quote`. These outcomes skip the judge.
 5. **Assess the evidence together.** A separate request sends only the generated answer and the verified quote or quotes. The judge returns `supported`, `contradicted` or `insufficient_evidence` with a reason. The CLI never sends a fixture label or the mock example as part of a live run.
 
+### Save JSON and Markdown reports
+
+Add `--report-dir` to a RAG command to save one question per run. The CLI renders both files from the same result without repeating retrieval, generation or assessment. Omit the option to keep the usual terminal output without writing files.
+
+With the live setup above, this command can make two billable requests.
+
+```sh
+.venv/bin/python src/cli.py --llm --rag "What grows in the striped pot and when does it need water?" \
+  --top-k 2 --report-dir reports/striped-pot
+```
+
+It writes UTF-8 files `reports/striped-pot/report.json` and `reports/striped-pot/report.md` relative to the current directory. Choose a **new directory** for each run. The CLI creates missing parents and rejects an existing destination, including an empty directory or symlink, before any model call. It writes both files in a temporary sibling directory and renames that directory only after both writes succeed. Generated files under `reports/` are ignored by Git.
+
+Each pair includes the UTC creation time, a stable case ID derived from the category and exact question, the model, retrieval limit, question, answer, ranked passages and scores, citations, verdict and reason. Both passages and citations retain source IDs and original line numbers. The JSON file extends the terminal fields with metadata and a `summary` of cases, completions, errors, verdict counts, passages and citations. Markdown shows the same results with multiline content in fenced blocks.
+
+- A completed decision, including `blocked`, `no_evidence` or `abstained`, counts once under its verdict. A completion does not imply support.
+- A provider or parsing failure has `status` set to `error`, `failed_stage` set to `generation` or `assessment`, a null verdict and no verdict counts. The pair retains retrieved passages and any parsed answer and citations. It excludes credentials, request headers and raw error messages. Use only synthetic content because the files retain the text you submit.
+
+To verify locally without a key, the first command saves a `no_evidence` pair and exits with code 1. The second checks the full report path in a temporary directory using real local retrieval and mocked generation and assessment. It does not verify live model responses.
+
+```sh
+env -i .venv/bin/python src/cli.py --llm --rag "Where are the orchids?" --report-dir reports/orchids
+env -i .venv/bin/python -m pytest -q tests/test_reports.py::test_report_pair_uses_one_rag_run
+```
+
 ## Input files
 
 Both flows default to the bundled [sources](fixtures/sources.json). Fixed evaluation also loads [cases](fixtures/cases.json). To try your own synthetic data, substitute local paths in this command.
@@ -163,7 +188,8 @@ For a verified quote, `--llm` replaces the last two rules. The model receives th
 - Exit `0` means all fixed labels matched or the RAG answer was `supported`.
 - Exit `1` means a fixed label mismatch or any other completed RAG verdict, including a block, no evidence or abstention. Fixed evaluation continues through all cases and shows mismatches.
 - Exit `2` means invalid arguments, a missing required API key, an unreadable file, malformed input JSON or an input schema error.
-- Exit `3` stops the run on a provider error, a timeout (30 seconds per socket operation), a refusal, an incomplete response or invalid model output. Stderr identifies the failed case or RAG stage (`generation` or `assessment`). There is no verdict for the failure and no final score or RAG report. Earlier fixed verdicts remain visible. There are no automatic retries or offline fallbacks.
+- Exit `3` stops the run on a provider error, a timeout (30 seconds per socket operation), a refusal, an incomplete response or invalid model output. Stderr identifies the failed case or RAG stage (`generation` or `assessment`). There is no final score or RAG output on stdout. Earlier fixed verdicts remain visible. With `--report-dir`, the files record the incomplete run. There are no automatic retries or offline fallbacks.
+- Exit `4` means the report destination was unavailable or the pair could not be written or published. Stderr identifies the path. A late write failure can occur after model calls. The CLI does not publish a partial pair or replace an earlier run.
 
 ## Limits and next steps
 

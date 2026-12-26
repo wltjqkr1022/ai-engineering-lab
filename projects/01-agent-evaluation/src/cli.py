@@ -25,6 +25,7 @@ from evaluator import (
 from json_utils import parse_json
 from openai_judge import OpenAIJudge
 from rag import MAX_PASSAGES, GeneratedAnswer, evaluate_generated, retrieve
+from reports import report_directory, write_reports
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 DEFAULT_MODEL = "gpt-5.4-mini"
@@ -59,12 +60,15 @@ def _provider(parser: argparse.ArgumentParser, model: str) -> OpenAIJudge:
     return OpenAIJudge(model, api_key)
 
 
-def _run_rag(args: argparse.Namespace, sources: Sources, parser: argparse.ArgumentParser) -> int:
+def _run_rag(
+    args: argparse.Namespace, sources: Sources, parser: argparse.ArgumentParser
+) -> tuple[dict, str | None]:
     category = args.category or "garden"
     top_k = args.top_k or 2
     blocked = category == "private_diary"
     passages = [] if blocked else retrieve(args.rag, sources, top_k)
     generated = GeneratedAnswer(answer=None, citations=[])
+    failed_stage = None
     if blocked:
         result = BLOCKED
     elif not passages:
@@ -78,7 +82,8 @@ def _run_rag(args: argparse.Namespace, sources: Sources, parser: argparse.Argume
             result = evaluate_generated(generated, passages, provider)
         except AssessmentError as exc:
             print(f"ERROR {stage} | {exc}", file=sys.stderr)
-            return 3
+            failed_stage = stage
+            result = None
 
     report = {
         "question": args.rag,
@@ -87,11 +92,10 @@ def _run_rag(args: argparse.Namespace, sources: Sources, parser: argparse.Argume
         "top_k": top_k,
         "retrieved": [p.model_dump() for p in passages],
         **generated.model_dump(),
-        "verdict": result.verdict,
-        "reason": result.reason,
+        "verdict": result.verdict if result else None,
+        "reason": result.reason if result else f"No verdict because {failed_stage} failed.",
     }
-    print(json.dumps(report, indent=2))
-    return 0 if result.verdict == "supported" else 1
+    return report, failed_stage
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -108,6 +112,10 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument(
         "--rag", metavar="QUESTION",
         help="With --llm, send a question and retrieved passages to OpenAI, then judge the answer",
+    )
+    parser.add_argument(
+        "--report-dir", type=Path,
+        help="Save report.json and report.md for --rag in a new directory",
     )
     parser.add_argument(
         "--top-k", type=int, choices=range(1, MAX_PASSAGES + 1),
@@ -128,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.rag is not None:
         if not args.rag.strip() or not args.llm:
             parser.error("--rag requires --llm and a nonblank question")
+    elif args.report_dir is not None:
+        parser.error("--report-dir requires --rag")
     elif args.top_k is not None or args.category is not None:
         parser.error("--top-k and --category require --rag")
 
@@ -138,7 +148,20 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
 
     if cases is None:
-        return _run_rag(args, sources, parser)
+        if args.report_dir is None:
+            report, failed_stage = _run_rag(args, sources, parser)
+        else:
+            try:
+                with report_directory(args.report_dir) as staging:
+                    report, failed_stage = _run_rag(args, sources, parser)
+                    write_reports(staging, report, failed_stage)
+            except (OSError, UnicodeError) as exc:
+                print(f"ERROR report | {args.report_dir} | {exc}", file=sys.stderr)
+                return 4
+        if failed_stage:
+            return 3
+        print(json.dumps(report, indent=2))
+        return 0 if report["verdict"] == "supported" else 1
 
     judge = _provider(parser, args.model) if args.llm else None
     matched = 0
