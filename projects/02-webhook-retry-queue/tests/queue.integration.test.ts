@@ -25,6 +25,27 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
     ...reading,
     payload: { ...reading.payload, simulation: "busy_once" },
   };
+  const busyAlways: Webhook = {
+    ...reading,
+    payload: { ...reading.payload, simulation: "busy_always" },
+  };
+
+  async function deadLetters() {
+    const { rows } = await second.query(
+      `SELECT d.event_id, d.attempt_count, d.reason, d.recorded_at,
+              d.recorded_at = j.finished_at AS same_finish_time
+       FROM webhook_dead_letters d JOIN webhook_jobs j USING (event_id)
+       ORDER BY d.event_id`,
+    );
+    return rows;
+  }
+
+  async function loadPreviousSchema(version: "pr8" | "pr9") {
+    const file = new URL(`./fixtures/${version}-schema.sql`, import.meta.url);
+    const sql = await readFile(file, "utf8");
+    await admin.query(`DROP TABLE ${schema}.webhook_dead_letters, ${schema}.webhook_jobs`);
+    await first.query(sql);
+  }
 
   async function persistedJob() {
     const { rows } = await second.query(
@@ -47,6 +68,22 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
     expect(rowCount).toBe(1);
   }
 
+  async function prepareFinalAttempt() {
+    expect((await post(busyAlways)).statusCode).toBe(202);
+    for (const [index, delay] of [5, 10, 20, 20].entries()) {
+      await processNext(first);
+      expect(await persistedJob()).toMatchObject({
+        state: "retry_wait",
+        outcome: "sensor_busy",
+        attempt_count: index + 1,
+        delay,
+        finished_at: null,
+      });
+      expect(await deadLetters()).toEqual([]);
+      await makeRetryDue();
+    }
+  }
+
   async function jobs() {
     const { rows } = await second.query(
       "SELECT event_id, payload, state, outcome FROM webhook_jobs ORDER BY event_id",
@@ -67,7 +104,7 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
   });
 
   beforeEach(async () => {
-    await admin.query(`TRUNCATE ${schema}.webhook_jobs`);
+    await admin.query(`TRUNCATE ${schema}.webhook_dead_letters, ${schema}.webhook_jobs`);
   });
 
   afterAll(async () => {
@@ -155,6 +192,7 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
       next_attempt_at: null,
       finished_at: expect.any(Date),
     });
+    expect(await deadLetters()).toEqual([]);
   });
 
   it("rolls back an interrupted handler so another worker can claim the same job", async () => {
@@ -193,6 +231,7 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
     await enqueue(first, { ...reading, eventId: "ready" });
     expect((await processNext(second))?.eventId).toBe("ready");
     expect(await persistedJob()).toEqual(future);
+    expect(await deadLetters()).toEqual([]);
   });
 
   it("preserves a retry across schema reapplication and duplicates, then succeeds", async () => {
@@ -232,23 +271,11 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
       next_attempt_at: null,
       finished_at: expect.any(Date),
     });
+    expect(await deadLetters()).toEqual([]);
   });
 
-  it("caps the delay and exhausts after five attempts including the original", async () => {
-    const busy = { ...reading, payload: { ...reading.payload, simulation: "busy_always" } };
-    expect((await post(busy)).statusCode).toBe(202);
-    for (const [index, delay] of [5, 10, 20, 20].entries()) {
-      await processNext(first);
-      expect(await persistedJob()).toMatchObject({
-        state: "retry_wait",
-        outcome: "sensor_busy",
-        attempt_count: index + 1,
-        delay,
-        finished_at: null,
-      });
-      await makeRetryDue();
-    }
-
+  it("caps the delay and records one dead letter on attempt five despite redelivery", async () => {
+    await prepareFinalAttempt();
     expect(await processNext(second)).toEqual({
       eventId: reading.eventId,
       state: "exhausted",
@@ -258,16 +285,60 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
     });
     const exhausted = await persistedJob();
     expect(exhausted).toMatchObject({
+      payload: busyAlways.payload,
       state: "exhausted",
       outcome: "sensor_busy",
       attempt_count: 5,
       next_attempt_at: null,
       finished_at: expect.any(Date),
     });
-    await first.query(schemaSql);
-    expect((await post(reading)).statusCode).toBe(200);
+    const letters = await deadLetters();
+    expect(letters).toEqual([
+      {
+        event_id: reading.eventId,
+        attempt_count: 5,
+        reason: "sensor_busy",
+        recorded_at: exhausted.finished_at,
+        same_finish_time: true,
+      },
+    ]);
+    const duplicates = await Promise.all([post(reading), post(busyAlways)]);
+    expect(duplicates.map((response) => response.statusCode)).toEqual([200, 200]);
     expect(await processNext(first)).toBeNull();
+    await first.query(schemaSql);
     expect(await persistedJob()).toEqual(exhausted);
+    expect(await deadLetters()).toEqual(letters);
+  });
+
+  it("keeps the final attempt locked until the worker records its dead letter", async () => {
+    await prepareFinalAttempt();
+    const result = await processNext(first, async (_, attempt) => {
+      expect(attempt).toBe(5);
+      expect(await processNext(second)).toBeNull();
+      expect(await deadLetters()).toEqual([]);
+      return { state: "retryable", outcome: "sensor_busy" };
+    });
+    expect(result?.state).toBe("exhausted");
+    expect(await processNext(second)).toBeNull();
+    expect(await deadLetters()).toHaveLength(1);
+  });
+
+  it("rolls back exhaustion if the dead-letter insert fails", async () => {
+    await prepareFinalAttempt();
+    const due = await persistedJob();
+    await first.query("ALTER TABLE webhook_dead_letters ADD CONSTRAINT reject_letter CHECK (false)");
+    try {
+      await expect(processNext(first)).rejects.toMatchObject({
+        code: "23514",
+        constraint: "reject_letter",
+      });
+      expect(await persistedJob()).toEqual(due);
+      expect(await deadLetters()).toEqual([]);
+    } finally {
+      await first.query("ALTER TABLE webhook_dead_letters DROP CONSTRAINT reject_letter");
+    }
+    expect(await processNext(second)).toMatchObject({ state: "exhausted", attemptCount: 5 });
+    expect(await deadLetters()).toHaveLength(1);
   });
 
   it("locks a due retry and preserves the exact schedule and count on rollback", async () => {
@@ -287,9 +358,7 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
   });
 
   it("upgrades the PR #8 schema twice without reviving terminal jobs", async () => {
-    const original = await readFile(new URL("./fixtures/pr8-schema.sql", import.meta.url), "utf8");
-    await admin.query(`DROP TABLE ${schema}.webhook_jobs`);
-    await first.query(original);
+    await loadPreviousSchema("pr8");
     await first.query(
       `INSERT INTO webhook_jobs (event_id, event_type, payload, state, outcome, finished_at)
        VALUES ('done', 'garden.reading', $1, 'completed', 'water', now()),
@@ -314,6 +383,38 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
       state: "completed",
       attemptCount: 1,
     });
+    expect(await processNext(first)).toBeNull();
+    expect(await deadLetters()).toEqual([]);
+  });
+
+  it("backfills only explicitly exhausted PR #9 jobs and preserves their finish time", async () => {
+    await loadPreviousSchema("pr9");
+    const finished = "2026-01-02T03:04:05.123456Z";
+    await first.query(
+      `INSERT INTO webhook_jobs
+         (event_id, event_type, payload, state, outcome, attempt_count,
+          last_attempt_at, finished_at, next_attempt_at)
+       VALUES ('spent', 'garden.reading', $1, 'exhausted', 'sensor_busy', 5, $2, $2, NULL),
+              ('ambiguous', 'garden.reading', $1, 'failed', 'sensor_busy', 5, $2, $2, NULL),
+              ('done', 'garden.reading', $1, 'completed', 'water', 5, $2, $2, NULL)`,
+      [reading.payload, finished],
+    );
+    const before = (await first.query("SELECT * FROM webhook_jobs ORDER BY event_id")).rows;
+    await first.query(schemaSql);
+    const letters = await deadLetters();
+    expect(letters).toEqual([
+      {
+        event_id: "spent",
+        attempt_count: 5,
+        reason: "sensor_busy",
+        recorded_at: new Date(finished),
+        same_finish_time: true,
+      },
+    ]);
+    await first.query(schemaSql);
+    expect(await deadLetters()).toEqual(letters);
+    const after = (await second.query("SELECT * FROM webhook_jobs ORDER BY event_id")).rows;
+    expect(after).toEqual(before);
     expect(await processNext(first)).toBeNull();
   });
 });

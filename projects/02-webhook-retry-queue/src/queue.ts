@@ -79,6 +79,18 @@ export async function processNext(
     );
     const [saved] = updated.rows;
     if (!saved) throw new Error("Claimed job was not updated");
+
+    if (state === "exhausted") {
+      // Copy the final outcome and exact database timestamp while we still hold the lock.
+      const letter = await client.query(
+        `INSERT INTO webhook_dead_letters (event_id, attempt_count, reason, recorded_at)
+         SELECT event_id, attempt_count, outcome, finished_at
+         FROM webhook_jobs WHERE event_id = $1 AND state = 'exhausted'`,
+        [event.eventId],
+      );
+      if (letter.rowCount !== 1) throw new Error("Dead letter was not recorded");
+    }
+
     await client.query("COMMIT");
     return {
       eventId: event.eventId,
