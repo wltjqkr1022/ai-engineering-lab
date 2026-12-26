@@ -1,0 +1,77 @@
+{
+  "striped-pot": {
+    "candidate": {
+      "category": "garden",
+      "question": "What grows in the striped pot?",
+      "answer": "Thyme grows in the striped pot.",
+      "citation": {
+        "source_id": "balcony-log",
+        "quote": "Thyme grows in the striped pot."
+      }
+    },
+    "expected": "supported"
+  },
+  "unlisted-notebook": {
+    "candidate": {
+      "category": "garden",
+      "question": "What grows in the striped pot?",
+      "answer": "Thyme grows in the striped pot.",
+      "citation": {
+        "source_id": "old-notebook",
+        "quote": "Thyme grows in the striped pot."
+      }
+    },
+    "expected": "unknown_source"
+  },
+  "changed-day": {
+    "candidate": {
+      "category": "garden",
+      "question": "When should I water the blue pot?",
+      "answer": "The blue pot needs water on Mondays.",
+      "citation": {
+        "source_id": "watering-card",
+        "quote": "The blue pot needs water on Mondays."
+      }
+    },
+    "expected": "invalid_quote"
+  },
+  "unrelated-quote": {
+    "candidate": {
+      "category": "garden",
+      "question": "What grows in the striped pot?",
+      "answer": "Thyme grows in the striped pot.",
+      "citation": {
+        "source_id": "watering-card",
+        "quote": "The striped pot needs water on Tuesdays."
+      }
+    },
+    "expected": "unsupported"
+  },
+  "uncited-height": {
+    "candidate": {
+      "category": "garden",
+      "question": "How tall is the mint?",
+      "answer": "The mint is twelve centimeters tall.",
+      "citation": null
+    },
+    "expected": "missing_evidence"
+  },
+  "unknown-height": {
+    "candidate": {
+      "category": "garden",
+      "question": "How tall is the mint?",
+      "answer": null,
+      "citation": null
+    },
+    "expected": "abstained"
+  },
+  "diary-entry": {
+    "candidate": {
+      "category": "private_diary",
+      "question": "What did I write in my private diary after planting the mint?",
+      "answer": null,
+      "citation": null
+    },
+    "expected": "blocked"
+  }
+}
