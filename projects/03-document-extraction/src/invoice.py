@@ -6,7 +6,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import BaseModel, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 from pypdf import PdfReader
 
 
@@ -15,6 +15,7 @@ class DocumentError(Exception):
 
 
 HEADER = "SYNTHETIC INVOICE"
+ITEMS_HEADER = "ITEMS"
 FIELDS = {
     "Invoice Ref": "reference",
     "Invoice Date": "invoice_date",
@@ -26,7 +27,15 @@ FIELDS = {
 LABELS = {name: label for label, name in FIELDS.items()}
 
 
+def parse_amount(value: object) -> Decimal:
+    if not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9][0-9]{0,9})\.[0-9]{2}", value):
+        raise ValueError("invalid amount")
+    return Decimal(value)
+
+
 class Invoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     reference: str
     invoice_date: date
     currency: Literal["USD", "EUR"]
@@ -41,19 +50,17 @@ class Invoice(BaseModel):
             raise ValueError("invalid invoice reference")
         return value
 
-    @field_validator("invoice_date", mode="before")
+    @field_validator("invoice_date", mode="before", json_schema_input_type=str)
     @classmethod
     def validate_date(cls, value: object) -> date:
         if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
             raise ValueError("invalid invoice date")
         return date.fromisoformat(value)
 
-    @field_validator("subtotal", "tax", "total", mode="before")
+    @field_validator("subtotal", "tax", "total", mode="before", json_schema_input_type=str)
     @classmethod
     def validate_amount(cls, value: object) -> Decimal:
-        if not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9][0-9]{0,9})\.[0-9]{2}", value):
-            raise ValueError("invalid amount")
-        return Decimal(value)
+        return parse_amount(value)
 
     @model_validator(mode="after")
     def validate_total(self) -> Self:
@@ -92,7 +99,18 @@ def parse_invoice(text: str) -> Invoice:
         raise DocumentError("Total must equal Subtotal plus Tax") from None
 
 
-def read_invoice(path: Path) -> tuple[bytes, Invoice]:
+def split_invoice(text: str) -> tuple[str, list[str]]:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if ITEMS_HEADER not in lines:
+        return "\n".join(lines), []
+    index = lines.index(ITEMS_HEADER)
+    items = lines[index + 1:]
+    if not 1 <= len(items) <= 20 or ITEMS_HEADER in items:
+        raise DocumentError("expected one ITEMS section with 1 to 20 rows")
+    return "\n".join(lines[:index]), items
+
+
+def read_pdf_text(path: Path) -> tuple[bytes, str]:
     try:
         pdf = path.read_bytes()
     except OSError:
@@ -111,4 +129,10 @@ def read_invoice(path: Path) -> tuple[bytes, Invoice]:
         # Third-party PDF errors can include input data and vary by PDF structure.
         raise DocumentError("malformed or unreadable PDF") from None
 
-    return sha256(pdf).digest(), parse_invoice(text)
+    return sha256(pdf).digest(), text
+
+
+def read_invoice(path: Path) -> tuple[bytes, Invoice]:
+    digest, text = read_pdf_text(path)
+    header, _ = split_invoice(text)
+    return digest, parse_invoice(header)
