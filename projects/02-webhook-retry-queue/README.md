@@ -1,12 +1,12 @@
 # Webhook Workflow & Safe Retry Queue
 
-A local Fastify server accepts synthetic garden readings. Each accepted event becomes one PostgreSQL job. A separate TypeScript worker makes at most one attempt per run. It records a watering recommendation or a failure in that row and schedules a bounded retry when a sensor is busy. It never contacts a device or an external service.
+A local Fastify server accepts synthetic garden readings. Each accepted event becomes one PostgreSQL job. A separate TypeScript worker makes at most one attempt per run. It records a watering recommendation or a failure, retries busy sensors with bounded backoff and saves exhausted jobs in a dead-letter queue for inspection. It never contacts a device or an external service.
 
 ## Set up or upgrade
 
 Use Node.js 24, npm and a running PostgreSQL instance with `createdb` and `psql` available. The examples assume your local role can create databases and connect on port 5432. Adjust the connection URLs for your local setup. Keep credentials out of the repository.
 
-Start from the repository root. For a fresh installation, create the database once. If you already have the queue from PR #8, stop the old server and workers, skip `createdb` and use your existing database URL.
+Start from the repository root. For a fresh installation, create the database once. If you already have the queue from PR #8 or #9, stop the old server and workers, skip `createdb` and use your existing database URL.
 
 ```sh
 cd projects/02-webhook-retry-queue
@@ -19,7 +19,11 @@ psql -X "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f schema.sql
 npm start
 ```
 
-The same `schema.sql` initializes a fresh table or upgrades the PR #8 table in place. Run it in a single transaction as shown. It replaces the state checks and the pending index, which requires a table lock. Old queued rows start at zero attempts and are eligible from their creation time. Completed and failed rows keep their outcome and finish time and count as one attempt. Reapplying the script preserves existing counts and schedules.
+The same `schema.sql` initializes a fresh database or upgrades the existing tables in place. Run it in a single transaction as shown. Updating the state checks requires a table lock.
+
+- PR #8 queued jobs start at zero attempts and are eligible from their creation time. Completed and failed jobs keep their outcome and finish time and count as one attempt.
+- PR #9 jobs already marked `exhausted` get one dead letter each, using their original attempt count, outcome and finish time. A `failed` job stays out even if its attempt count or reason resembles retry exhaustion.
+- Reapplying the script preserves existing jobs, schedules and dead letters.
 
 The server listens on `127.0.0.1` at port 3000 by default. Set `PORT` to change it. This synthetic endpoint has no signature verification. Keep it local.
 
@@ -79,9 +83,26 @@ The limit is **five committed attempts including the first**. After retryable fa
 | `retry_wait` | The latest attempt returned `sensor_busy` | Eligible when `next_attempt_at` is reached |
 | `completed` | For `blue` and `gold`, record `water` below 30 percent or `hold` otherwise | None |
 | `failed` | Any other pot, such as `silver`, returns `unknown_pot` even with a simulation | None |
-| `exhausted` | The fifth attempt returned `sensor_busy` | None |
+| `exhausted` | The fifth attempt returned `sensor_busy` and the worker recorded a dead letter | None |
 
 `outcome` holds the most recent result. A successful retry replaces the prior error. Only terminal jobs have a `finished_at` timestamp.
+
+## Inspect dead letters
+
+On the fifth retryable failure, the worker marks the job `exhausted` and inserts one row into `webhook_dead_letters` in the same transaction. If the insert fails, the previous attempt count and due time remain in effect. The next worker can try that final attempt again. After commit, ordinary workers skip the exhausted job and duplicate webhooks leave both rows unchanged.
+
+The event ID is both the dead letter's primary key and a foreign key to the original job. The entry records the final attempt count, failure reason and exact job finish time. The payload stays in `webhook_jobs`. Use this read-only query to inspect entries with their original readings.
+
+```sh
+psql -X "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+SELECT d.event_id, d.attempt_count, d.reason, d.recorded_at, j.payload
+FROM webhook_dead_letters AS d
+JOIN webhook_jobs AS j USING (event_id)
+ORDER BY d.recorded_at, d.event_id;
+SQL
+```
+
+For the `busy_always` example, expect one row with attempt count `5` and reason `sensor_busy`. Earlier retries, successful readings and permanent `unknown_pot` failures produce no entries. The queue supports inspection only. There is no replay, deletion or admin endpoint.
 
 ## Duplicate delivery and interruption
 
@@ -89,7 +110,7 @@ The case-sensitive `event_id` primary key is the identity for this single synthe
 
 The worker uses [one PostgreSQL connection per transaction](https://node-postgres.com/features/transactions). It claims the earliest due `queued` or `retry_wait` row with [FOR UPDATE SKIP LOCKED](https://www.postgresql.org/docs/17/sql-select.html), breaking ties by event ID. A second worker can skip that row and finish another job first.
 
-The attempt count, outcome, state and timestamps commit together. An unexpected exception rolls back the attempt. If the process dies before commit, PostgreSQL releases its lock when the connection closes and the previous count and schedule remain intact. A committed retry survives restarts. Unexpected exceptions can recur without consuming the retry budget, which applies only to explicit processing results. This design relies on short, database-only work. It cannot undo an external effect and has no dead-letter workflow.
+The attempt count, outcome, state and timestamps commit together. An unexpected exception rolls back the attempt. If the process dies before commit, PostgreSQL releases its lock when the connection closes and the previous count and schedule remain intact. A committed retry survives restarts. Unexpected exceptions can recur without consuming the retry budget, which applies only to explicit processing results. This design relies on short, database-only work. It cannot undo an external effect.
 
 ## Verify
 
@@ -104,6 +125,6 @@ npm run test:integration
 
 `npm test` runs both suites. `npm run test:integration` selects just the PostgreSQL suite. Without `TEST_DATABASE_URL`, Vitest reports the database tests as skipped. Tests never fall back to `DATABASE_URL`. Each integration suite creates and drops its own randomly named schema.
 
-The request tests cover validation, duplicates and write failures. The database tests upgrade a copy of the PR #8 schema, reapply the migration, check twelve simultaneous deliveries and exercise independent workers. They verify the scheduled intervals before moving timestamps in the test schema to exercise early claims, successful retries, exhaustion and rollback without sleeping.
+The request tests cover validation, duplicates and write failures. The database tests upgrade copies of the PR #8 and #9 schemas, reapply the migration, check twelve simultaneous deliveries and exercise independent workers. They verify the scheduled intervals before moving timestamps in the test schema to exercise retries without sleeping. One test forces PostgreSQL to reject the dead-letter insert and verifies that the job update rolls back.
 
-Local verification used Node.js 24.18.1 and PostgreSQL 17.11. All 13 request tests and 11 database tests passed. In a separate HTTP run, the retry timestamp survived a PostgreSQL restart and a duplicate delivery. Exiting a test worker after its update but before commit left the previous schedule in place. The next worker completed attempt two.
+Local verification used Node.js 24.18.1 and PostgreSQL 17.11. All 13 request tests and 14 database tests passed. In a separate HTTP run, two worker processes competed for the final attempt. One recorded exhaustion and the other returned `idle`. After redelivery and a PostgreSQL restart, the inspection query still returned exactly one entry for that event with the original payload.

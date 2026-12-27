@@ -44,3 +44,17 @@ ALTER TABLE webhook_jobs
 DROP INDEX IF EXISTS webhook_jobs_pending;
 CREATE INDEX IF NOT EXISTS webhook_jobs_due
     ON webhook_jobs (next_attempt_at, event_id) WHERE state IN ('queued', 'retry_wait');
+
+CREATE TABLE IF NOT EXISTS webhook_dead_letters (
+    event_id text PRIMARY KEY REFERENCES webhook_jobs (event_id),
+    attempt_count integer NOT NULL CHECK (attempt_count > 0),
+    reason text NOT NULL,
+    recorded_at timestamptz NOT NULL
+);
+
+-- Only PR #9's explicit exhausted state proves the retry budget was spent.
+INSERT INTO webhook_dead_letters (event_id, attempt_count, reason, recorded_at)
+SELECT event_id, attempt_count, outcome, finished_at
+FROM webhook_jobs
+WHERE state = 'exhausted'
+ON CONFLICT (event_id) DO NOTHING;
