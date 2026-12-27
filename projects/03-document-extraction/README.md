@@ -1,12 +1,87 @@
 # Document Extraction & Idempotent Processing
 
-Extract structured fields from synthetic documents, validate them, and store accepted records consistently across retries.
+This project extracts six fields from a synthetic text-based invoice PDF with pypdf, validates them with Pydantic, and commits one PostgreSQL row per distinct PDF. It runs locally without API keys.
 
-## Planned milestones
+## Set up locally
 
-1. Start with text-based PDFs and extract text with pypdf.
-2. Define a Pydantic schema for LLM-assisted extraction and validate required fields and amounts.
-3. Store validated records in PostgreSQL and verify that repeated processing does not create duplicate records.
-4. Use pytest to cover malformed documents, missing fields, inconsistent totals, and repeated input.
+Use Python 3.11 or later, a running PostgreSQL instance, and the PostgreSQL command-line tools. From the repository root, create a virtual environment and a fresh database. The examples assume your local role can connect on port 5432 and create databases. Set `DATABASE_URL` for your own local instance and keep credentials out of the repository.
 
-Use `src/` for the pipeline, `tests/` for validation and persistence tests, and `fixtures/` for synthetic documents.
+```sh
+cd projects/03-document-extraction
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+createdb -h localhost document_extraction
+export DATABASE_URL='postgresql://localhost:5432/document_extraction'
+psql -X "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f schema.sql
+```
+
+For ingestion alone, install `requirements.txt`. The development requirements also install pytest and the synthetic fixture generator's PDF library. Reapply `schema.sql` to an initialized database with the same command. It preserves existing rows.
+
+## Supported invoice layout
+
+Use a single, unencrypted PDF page with selectable text in one column. The first nonblank line must be `SYNTHETIC INVOICE`. Each following nonblank line must contain one of the labels below, a colon, and its value. Fields may appear in any order and each must appear exactly once. The parser ignores blank lines and trims surrounding whitespace from lines and values. Labels and codes are case-sensitive.
+
+```text
+SYNTHETIC INVOICE
+Invoice Ref: DEMO-001
+Invoice Date: 2026-01-15
+Currency: USD
+Subtotal: 0.10
+Tax: 0.20
+Total: 0.30
+```
+
+| Field | Validation |
+| --- | --- |
+| Invoice Ref | 1–32 ASCII uppercase letters, digits or hyphens, starting with a letter or digit |
+| Invoice Date | Calendar date in `YYYY-MM-DD` form |
+| Currency | `USD` or `EUR` |
+| Subtotal, Tax, Total | Nonnegative fixed-point amounts from `0.00` to `9999999999.99`, with two decimal places and no leading zeroes except for amounts below 1 |
+| Total | Must equal Subtotal plus Tax exactly |
+
+Amounts use Python `Decimal` and PostgreSQL `numeric(12, 2)`. The format accepts plain ASCII digits and a decimal point. It excludes signs, currency symbols, separators, and scientific notation.
+
+## Generate, ingest, and inspect
+
+```sh
+sample_dir=$(mktemp -d)
+python fixtures/generate_invoice.py "$sample_dir/invoice.pdf"
+python -m src.ingest "$sample_dir/invoice.pdf"
+python -m src.ingest "$sample_dir/invoice.pdf"
+psql -X "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+SELECT reference, invoice_date, currency, subtotal, tax, total
+FROM extracted_invoices;
+SQL
+```
+
+On a fresh database the two CLI runs print these JSON lines, respectively, and the query returns one row with total `0.30`.
+
+```jsonl
+{"status": "inserted"}
+{"status": "duplicate"}
+```
+
+Both outcomes exit with code `0` after PostgreSQL confirms the commit. Input, configuration, and database errors exit with code `1`, write a short diagnostic to stderr, and leave stdout empty. Examples include `error: PDF has no extractable text`, `error: duplicate field: Tax`, and `error: Total must equal Subtotal plus Tax`. Missing or unreadable files, malformed PDFs, unsupported layouts and invalid fields fail before the CLI connects. If a commit cannot be confirmed, resolve any database error and submit the same PDF again.
+
+## Storage and retries
+
+The CLI reads the file once. Extraction and SHA-256 both use that byte snapshot. The `extracted_invoices` table stores the 32-byte digest as its primary key along with the six validated fields. It stores no raw PDF, extracted text, filename, or connection settings. CLI status and error messages omit field values, raw driver errors, and the connection string.
+
+A parameterized `INSERT … ON CONFLICT (pdf_sha256) DO NOTHING` runs in one transaction. Concurrent submissions with identical bytes compete for the same key and create one durable row. Renaming or copying the same bytes gives a duplicate. A changed PDF, including a metadata-only change, has a different identity and can create a row with the same invoice reference. The first committed row for a digest remains in place.
+
+A rejected transaction leaves no partial row. If the connection is lost during commit, a retry with the same bytes inserts the row when the first transaction rolled back or returns `duplicate` when the first transaction committed.
+
+This milestone supports only the synthetic layout above. Image-only scans require OCR and are rejected here. There is no OCR, LLM extraction, line-item parsing, business-level deduplication, or processing of other document formats.
+
+## Verify
+
+Run the non-database tests with `python -m pytest -q`. For the full suite, create a separate local test database and use a role that can create schemas there.
+
+```sh
+createdb -h localhost document_extraction_test
+export TEST_DATABASE_URL='postgresql://localhost:5432/document_extraction_test'
+python -m pytest -q
+```
+
+Database tests require `TEST_DATABASE_URL`, skip when it is absent, and never fall back to `DATABASE_URL`. Each test creates and drops its own schema. The suite generates real PDFs, including an image-only page. It checks validation, exact storage, sequential and concurrent duplicate submission, and schema reapplication. A deferred PostgreSQL constraint forces rollback at commit, and a separate test simulates a lost commit acknowledgement after a real commit. Both tests exercise safe resubmission.
