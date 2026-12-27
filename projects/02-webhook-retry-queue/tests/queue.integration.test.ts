@@ -4,6 +4,7 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { enqueue, processNext } from "../src/queue.js";
 import { buildApp, type Webhook } from "../src/webhook.js";
+import { runWorker, timestamp } from "./run-worker.js";
 
 const testUrl = process.env.TEST_DATABASE_URL;
 
@@ -12,6 +13,7 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
   const admin = new Pool({ connectionString: testUrl });
   let schemaCreated = false;
   let schemaSql: string;
+  let workerUrl: string;
   let first: Pool;
   let second: Pool;
   const app = buildApp((event) => enqueue(first, event));
@@ -84,6 +86,21 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
     }
   }
 
+  function expectTerminalAlert(state: "failed" | "exhausted", outcome: string, attemptCount: number) {
+    const result = runWorker(workerUrl);
+    const fields = { eventId: reading.eventId, state, attemptCount };
+    expect(result).toEqual({
+      status: 0,
+      stdout: { timestamp, kind: "job_result", ...fields, outcome, nextAttemptAt: null },
+      stderr: {
+        timestamp: result.stdout?.timestamp,
+        kind: "job_failure_alert",
+        ...fields,
+        reason: outcome,
+      },
+    });
+  }
+
   async function jobs() {
     const { rows } = await second.query(
       "SELECT event_id, payload, state, outcome FROM webhook_jobs ORDER BY event_id",
@@ -95,6 +112,7 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
     // Only this generated identifier is interpolated. Never use a shared search path.
     const url = new URL(testUrl!);
     url.searchParams.set("options", `-c search_path=${schema} -c statement_timeout=3000`);
+    workerUrl = url.href;
     first = new Pool({ connectionString: url.href });
     second = new Pool({ connectionString: url.href });
     await admin.query(`CREATE SCHEMA ${schema}`);
@@ -145,6 +163,61 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
     expect(responses.filter((response) => response.statusCode === 202)).toHaveLength(1);
     expect(responses.filter((response) => response.statusCode === 200)).toHaveLength(11);
     expect(await jobs()).toHaveLength(1);
+  });
+
+  it("logs the committed retry time and subsequent success without alerts", async () => {
+    expect((await post(busyOnce)).statusCode).toBe(202);
+    const retry = runWorker(workerUrl);
+    const scheduled = await persistedJob();
+    expect(retry).toEqual({
+      status: 0,
+      stdout: {
+        timestamp,
+        kind: "job_result",
+        eventId: reading.eventId,
+        state: "retry_wait",
+        outcome: "sensor_busy",
+        attemptCount: 1,
+        nextAttemptAt: scheduled.next_attempt_at.toISOString(),
+      },
+      stderr: null,
+    });
+    await makeRetryDue();
+    expect(runWorker(workerUrl)).toEqual({
+      status: 0,
+      stdout: {
+        timestamp,
+        kind: "job_result",
+        eventId: reading.eventId,
+        state: "completed",
+        outcome: "water",
+        attemptCount: 2,
+        nextAttemptAt: null,
+      },
+      stderr: null,
+    });
+  });
+
+  it("reports a missing queue schema without exposing the SQL or a job status", () => {
+    const uninitialized = new URL(workerUrl);
+    uninitialized.searchParams.set("options", `-c search_path=${schema}_missing`);
+    expect(runWorker(uninitialized.href)).toEqual({
+      status: 1,
+      stdout: null,
+      stderr: { timestamp, kind: "worker_error", reason: "database_schema_missing" },
+    });
+  });
+
+  it("alerts once for a permanent failure, omits the payload and stays idle on redelivery", async () => {
+    const unknown = { ...reading, payload: { potId: "private-pot-marker", moisturePercent: 13 } };
+    expect((await post(unknown)).statusCode).toBe(202);
+    expectTerminalAlert("failed", "unknown_pot", 1);
+    expect((await post(unknown)).statusCode).toBe(200);
+    expect(runWorker(workerUrl)).toEqual({
+      status: 0,
+      stdout: { timestamp, kind: "worker_idle", state: "idle" },
+      stderr: null,
+    });
   });
 
   it("lets an independent worker skip a locked job and complete the next one", async () => {
@@ -339,6 +412,31 @@ describe.skipIf(!testUrl)("PostgreSQL queue (requires TEST_DATABASE_URL)", () =>
     }
     expect(await processNext(second)).toMatchObject({ state: "exhausted", attemptCount: 5 });
     expect(await deadLetters()).toHaveLength(1);
+  });
+
+  it("reports a rollback as a worker error and alerts only after exhaustion commits", async () => {
+    await prepareFinalAttempt();
+    const due = await persistedJob();
+    await first.query("ALTER TABLE webhook_dead_letters ADD CONSTRAINT private_marker CHECK (false)");
+    try {
+      expect(runWorker(workerUrl)).toEqual({
+        status: 1,
+        stdout: null,
+        stderr: { timestamp, kind: "worker_error", reason: "database_write_rejected" },
+      });
+      expect(await persistedJob()).toEqual(due);
+      expect(await deadLetters()).toEqual([]);
+    } finally {
+      await first.query("ALTER TABLE webhook_dead_letters DROP CONSTRAINT private_marker");
+    }
+    expectTerminalAlert("exhausted", "sensor_busy", 5);
+    expect(await deadLetters()).toHaveLength(1);
+    expect((await post(busyAlways)).statusCode).toBe(200);
+    expect(runWorker(workerUrl)).toEqual({
+      status: 0,
+      stdout: { timestamp, kind: "worker_idle", state: "idle" },
+      stderr: null,
+    });
   });
 
   it("locks a due retry and preserves the exact schedule and count on rollback", async () => {

@@ -11,9 +11,9 @@
     "typecheck": "tsc --noEmit",
     "start": "node dist/server.js",
     "worker": "node dist/worker.js",
-    "test": "vitest run",
-    "test:unit": "vitest run tests/webhook.test.ts",
-    "test:integration": "vitest run tests/queue.integration.test.ts"
+    "test": "npm run build && vitest run",
+    "test:unit": "npm test -- tests/webhook.test.ts tests/worker.test.ts",
+    "test:integration": "npm test -- tests/queue.integration.test.ts"
   },
   "dependencies": {
     "fastify": "^5.12.10",
