@@ -23,6 +23,7 @@ The same `schema.sql` initializes a fresh database or upgrades the existing tabl
 
 - PR #8 queued jobs start at zero attempts and are eligible from their creation time. Completed and failed jobs keep their outcome and finish time and count as one attempt.
 - PR #9 jobs already marked `exhausted` get one dead letter each, using their original attempt count, outcome and finish time. A `failed` job stays out even if its attempt count or reason resembles retry exhaustion.
+- If you already applied the PR #10 schema, rebuild the worker to enable logging. No further schema change is required.
 - Reapplying the script preserves existing jobs, schedules and dead letters.
 
 The server listens on `127.0.0.1` at port 3000 by default. Set `PORT` to change it. This synthetic endpoint has no signature verification. Keep it local.
@@ -55,7 +56,41 @@ npm run worker
 psql -X "$DATABASE_URL" -c 'SELECT event_id, state, outcome, finished_at FROM webhook_jobs ORDER BY created_at, event_id'
 ```
 
-The first run prints `{"eventId":"reading-1","state":"completed","outcome":"water","attemptCount":1,"nextAttemptAt":null}`. The second prints `{"state":"idle"}` because there is no unlocked job due now. The query shows one completed row.
+The first run prints a timestamped `job_result` with state `completed`, outcome `water`, attempt count 1 and no next attempt. The second prints `worker_idle` because there is no unlocked job due now. The query shows one completed row.
+
+## Observe worker logs and local failure alerts
+
+With the server running and no other jobs due, send a reading for an unknown pot. Run the worker in the second terminal. Use `--silent` to omit npm's script banner so each worker record is one JSON line.
+
+```sh
+curl -i http://127.0.0.1:3000/webhooks \
+  -H 'Content-Type: application/json' \
+  --data '{"eventId":"alert-demo","type":"garden.reading","payload":{"potId":"silver","moisturePercent":23}}'
+npm run --silent worker >>worker.log 2>>worker-errors.log
+tail -n 1 worker.log
+tail -n 1 worker-errors.log
+```
+
+The first file receives the committed result on stdout. The second receives the local failure alert on stderr. Both records share the event ID, attempt count and UTC output timestamp.
+
+```jsonl
+{"kind":"job_result","timestamp":"2026-12-27T08:03:09.079Z","eventId":"alert-demo","state":"failed","attemptCount":1,"outcome":"unknown_pot","nextAttemptAt":null}
+{"kind":"job_failure_alert","timestamp":"2026-12-27T08:03:09.079Z","eventId":"alert-demo","state":"failed","attemptCount":1,"reason":"unknown_pot"}
+```
+
+Omit the redirects to watch both streams in the terminal. Filter stderr by `kind` to distinguish a job alert from a worker error.
+
+| Worker outcome | stdout | stderr | Exit code |
+| --- | --- | --- | --- |
+| Success or scheduled retry | `job_result` with `completed` or `retry_wait` | No alert | 0 |
+| Permanent failure | `job_result` with `failed` | `job_failure_alert` with `unknown_pot` | 0 |
+| Retry budget spent | `job_result` with `exhausted` | `job_failure_alert` with `sensor_busy` | 0 |
+| No unlocked job due | `worker_idle` | No alert | 0 |
+| Configuration error, lost connection during processing or rejected transaction | No job result | `worker_error` with a fixed reason such as `database_url_missing`, `database_unavailable` or `database_write_rejected` | 1 |
+
+Only a confirmed commit produces a job result or failure alert. The worker omits the webhook payload, database URL, credentials and raw exception text. If the connection drops during commit, check the database for the outcome. A pool shutdown error can follow a committed result and sets exit code 1.
+
+Alerts are local and best effort. A stop between commit and output can lose either line. Redelivery and later idle runs do not repeat alerts. Inspect the job or dead-letter tables for durable state. There is no external notification service or alert delivery queue.
 
 ## Observe a retry
 
@@ -114,7 +149,7 @@ The attempt count, outcome, state and timestamps commit together. An unexpected 
 
 ## Verify
 
-Run the request tests without PostgreSQL using `npm run test:unit`. For the full suite, create a separate test database once. The test role needs permission to create a schema there.
+Run the request and worker configuration tests without PostgreSQL using `npm run test:unit`. For the full suite, create a separate test database once. The test role needs permission to create a schema there.
 
 ```sh
 createdb -h localhost webhook_queue_test
@@ -123,8 +158,8 @@ npm test
 npm run test:integration
 ```
 
-`npm test` runs both suites. `npm run test:integration` selects just the PostgreSQL suite. Without `TEST_DATABASE_URL`, Vitest reports the database tests as skipped. Tests never fall back to `DATABASE_URL`. Each integration suite creates and drops its own randomly named schema.
+`npm test` builds the worker and runs all suites. `npm run test:integration` selects just the PostgreSQL suite. Without `TEST_DATABASE_URL`, Vitest reports the database tests as skipped. Tests never fall back to `DATABASE_URL`. Each integration suite creates and drops its own randomly named schema.
 
 The request tests cover validation, duplicates and write failures. The database tests upgrade copies of the PR #8 and #9 schemas, reapply the migration, check twelve simultaneous deliveries and exercise independent workers. They verify the scheduled intervals before moving timestamps in the test schema to exercise retries without sleeping. One test forces PostgreSQL to reject the dead-letter insert and verifies that the job update rolls back.
 
-Local verification used Node.js 24.18.1 and PostgreSQL 17.11. All 13 request tests and 14 database tests passed. In a separate HTTP run, two worker processes competed for the final attempt. One recorded exhaustion and the other returned `idle`. After redelivery and a PostgreSQL restart, the inspection query still returned exactly one entry for that event with the original payload.
+Local verification used Node.js 24.18.1 and PostgreSQL 17.11. All 16 unit tests and 18 database tests passed. The worker tests run the compiled entry point and check both streams and the exit code. A rejected dead-letter insert produced only a worker error. A later committed final attempt produced one exhaustion alert. A separate HTTP run verified that redelivery, scheduled retries, idle runs and success produced no failure alerts.
